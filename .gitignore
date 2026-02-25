@@ -1,3 +1,6 @@
 .env
 __pycache__/
 *.pyc
+
+_backup/
+main.CONFLICT_*.py
