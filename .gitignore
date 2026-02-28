@@ -4,3 +4,7 @@ __pycache__/
 
 _backup/
 main.CONFLICT_*.py
+
+# local backups
+main.py.bak*
+main.py.broken*
