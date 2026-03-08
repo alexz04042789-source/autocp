@@ -1,5 +1,8 @@
 # Секреты
+.env
 .env*
+!.env.example
+
 auth.json
 secrets.py
 
@@ -15,3 +18,6 @@ main.CONFLICT_*
 __pycache__/
 *.py[cod]
 .venv/
+*.pyc
+*.tmp
+.DS_Store
