@@ -1,14 +1,17 @@
-.env
-__pycache__/
-*.pyc
+# Секреты
+.env*
+auth.json
+secrets.py
 
+# Бэкапы и мусор (включая те, что на фото)
+backup/
 _backup/
-main.CONFLICT_*.py
+*.ok
+*.bak*
+*.broken*
+main.CONFLICT_*
 
-# local backups
-main.py.bak*
-main.py.broken*
-
-# local backups
-main.py.bak*
-main.py.broken*
+# Python
+__pycache__/
+*.py[cod]
+.venv/

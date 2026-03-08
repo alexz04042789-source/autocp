@@ -163,3 +163,224 @@ def product_image_add(webhook_url: str, product_id: int, file_data: List[str], s
         if isinstance(res, dict) and res.get("id") is not None:
             return int(res["id"])
         return 0
+        
+def get_document_content(webhook_url: str, document_id: str | int, timeout: int = 120) -> bytes:
+    """
+    Получить байты .docx из Bitrix Document Generator:
+    1) crm.documentgenerator.document.get
+    2) скачать файл по downloadUrlMachine / downloadUrl
+    Поддерживаем оба формата ответа:
+       - result.downloadUrlMachine
+       - result.document.downloadUrlMachine
+    """
+    data = call_post(
+        webhook_url,
+        "crm.documentgenerator.document.get",
+        {"id": int(document_id)},
+        timeout=timeout,
+    )
+
+    res = data.get("result") or {}
+    doc = res.get("document") if isinstance(res, dict) else None
+
+    url = None
+    if isinstance(doc, dict):
+        url = doc.get("downloadUrlMachine") or doc.get("downloadUrl")
+    if not url and isinstance(res, dict):
+        url = res.get("downloadUrlMachine") or res.get("downloadUrl")
+
+    if not url:
+        raise B24Error(f"document.get: no downloadUrlMachine in response: {data}")
+
+    try:
+        r = requests.get(url, timeout=timeout)
+        r.raise_for_status()
+        return r.content
+    except requests.RequestException as e:
+        raise B24Error(f"Failed to download document from download URL: {e}") from e
+
+
+def upload_kp_to_deal(
+    webhook_url: str,
+    deal_id: str | int,
+    file_content: bytes,
+    filename: str,
+    field_code: str,
+) -> bool:
+    """
+    Загрузить файл в file-поле сделки через crm.deal.update.
+    Формат для single file field:
+      UF_CRM_xxx: { fileData: [filename, base64] }
+    """
+    file_data = make_file_data(filename, file_content)
+
+    payload = {
+        "id": int(deal_id),
+        "fields": {
+            field_code: {
+                "fileData": file_data
+            }
+        },
+        "params": {
+            "REGISTER_SONET_EVENT": "N"
+        }
+    }
+
+    data = call_post(webhook_url, "crm.deal.update", payload)
+    return bool(data.get("result"))
+
+def download_document_by_url(url: str, timeout: int = 120) -> bytes:
+    """
+    Скачать docx по прямой ссылке/URL, которую отдает BP Bitrix (DocumentDocx).
+    """
+    if not url or not str(url).strip():
+        raise B24Error("Empty document URL")
+
+    try:
+        r = requests.get(str(url).strip(), timeout=timeout)
+        r.raise_for_status()
+        return r.content
+    except requests.RequestException as e:
+        raise B24Error(f"Failed to download document by url: {e}") from e
+
+def document_list(
+    webhook_url: str,
+    *,
+    entity_type_id: int,
+    entity_id: int,
+    timeout: int = 120,
+) -> list[dict]:
+    """
+    Получить список документов генератора по CRM-сущности.
+    Для сделки entity_type_id = 2.
+    """
+    data = call_post(
+        webhook_url,
+        "crm.documentgenerator.document.list",
+        {
+            "filter": {
+                "entityTypeId": int(entity_type_id),
+                "entityId": int(entity_id),
+            }
+        },
+        timeout=timeout,
+    )
+
+    res = data.get("result") or {}
+    if isinstance(res, dict):
+        return res.get("documents") or res.get("items") or []
+    if isinstance(res, list):
+        return res
+    return []
+
+
+def get_latest_deal_document_content(
+    webhook_url: str,
+    deal_id: int,
+    timeout: int = 120,
+) -> bytes:
+    """
+    Находит самый свежий документ по сделке и скачивает его содержимое.
+    """
+    docs = document_list(
+        webhook_url,
+        entity_type_id=2,   # deal
+        entity_id=int(deal_id),
+        timeout=timeout,
+    )
+
+    if not docs:
+        raise B24Error(f"No generated documents found for deal {deal_id}")
+
+    def _doc_id(doc: dict) -> int:
+        raw = doc.get("id") or doc.get("ID") or 0
+        try:
+            return int(raw)
+        except Exception:
+            return 0
+
+    latest = max(docs, key=_doc_id)
+    latest_id = _doc_id(latest)
+
+    if not latest_id:
+        raise B24Error(f"Could not determine latest document id for deal {deal_id}: {latest}")
+
+    return get_document_content(webhook_url, latest_id, timeout=timeout)
+
+def document_template_list(webhook_url: str, timeout: int = 120) -> list[dict]:
+    """
+    Получить список шаблонов генератора документов.
+    """
+    data = call_post(
+        webhook_url,
+        "crm.documentgenerator.template.list",
+        {},
+        timeout=timeout,
+    )
+
+    res = data.get("result") or {}
+    if isinstance(res, dict):
+        return res.get("templates") or res.get("items") or []
+    if isinstance(res, list):
+        return res
+    return []
+
+def document_add(
+    webhook_url: str,
+    *,
+    template_id: int,
+    entity_type_id: int,
+    entity_id: int,
+    values: dict | None = None,
+    timeout: int = 120,
+) -> int:
+    """
+    Создать документ генератора по шаблону и CRM-сущности.
+    Для сделки entity_type_id = 2.
+    """
+    payload = {
+        "templateId": int(template_id),
+        "entityTypeId": int(entity_type_id),
+        "entityId": int(entity_id),
+    }
+    if values:
+        payload["values"] = values
+
+    data = call_post(
+        webhook_url,
+        "crm.documentgenerator.document.add",
+        payload,
+        timeout=timeout,
+    )
+
+    res = data.get("result")
+    if isinstance(res, int) or (isinstance(res, str) and str(res).isdigit()):
+        return int(res)
+
+    if isinstance(res, dict):
+        if res.get("id") is not None:
+            return int(res["id"])
+        if isinstance(res.get("document"), dict) and res["document"].get("id") is not None:
+            return int(res["document"]["id"])
+
+    raise B24Error(f"document.add: cannot read id from response: {data}")
+
+
+def create_and_get_document_content(
+    webhook_url: str,
+    *,
+    template_id: int,
+    deal_id: int,
+    timeout: int = 120,
+) -> bytes:
+    """
+    Создать документ по шаблону для сделки и сразу скачать его содержимое.
+    """
+    document_id = document_add(
+        webhook_url,
+        template_id=int(template_id),
+        entity_type_id=2,   # deal
+        entity_id=int(deal_id),
+        timeout=timeout,
+    )
+    return get_document_content(webhook_url, document_id, timeout=timeout)

@@ -1,4 +1,4 @@
-# main.py - VERSION 68 (STABLE FIX: deal UF photo overwrite + product PROPERTY_<id>; detailPicture optional)
+# main.py - VERSION 69 (AI optional via server2; product gets original image, deal gets AI image if enabled)
 # -*- coding: utf-8 -*-
 
 import base64
@@ -11,6 +11,8 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+
+from ai_processor import call_ai_server
 
 
 def log(msg: str) -> None:
@@ -122,16 +124,82 @@ def extract_img(soup: BeautifulSoup, base_url: str) -> str:
     return ""
 
 
-def download_image_as_b24_file(url: str) -> Optional[list]:
+def download_image_bytes(url: str) -> Optional[bytes]:
     if not url:
         return None
     try:
         r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
         r.raise_for_status()
-        return ["product.jpg", base64.b64encode(r.content).decode("utf-8")]
+        return r.content
     except Exception as e:
         log(f"Image download error: {e}")
         return None
+
+
+def bytes_to_b24_file(content: bytes, filename: str = "product.jpg") -> list:
+    return [filename, base64.b64encode(content).decode("utf-8")]
+
+
+# --- AI / SERVER2 ---
+def _is_ai_enabled_value(v: object) -> bool:
+    """
+    Bitrix enumeration может вернуть:
+    - "Да"
+    - "да"
+    - "Y"
+    - "1"
+    - ID варианта (строкой/числом)
+    - list/dict в некоторых кейсах
+
+    Временная безопасная логика:
+    - всё, что явно похоже на "нет"/пусто -> False
+    - всё остальное непустое -> True, если менеджер выбрал не "Нет"
+    """
+    if v is None:
+        return False
+
+    if isinstance(v, (list, tuple, set)):
+        if not v:
+            return False
+        v = next(iter(v), None)
+        if v is None:
+            return False
+
+    if isinstance(v, dict):
+        # если вдруг Bitrix вернёт структуру
+        for key in ("VALUE", "value", "NAME", "name", "ID", "id"):
+            if key in v and v[key] not in (None, ""):
+                v = v[key]
+                break
+
+    s = str(v).strip().lower()
+
+    if s in {"", "0", "нет", "no", "n", "false", "не выбрано", "null", "none"}:
+        return False
+
+    if s in {"да", "yes", "y", "true", "1"}:
+        return True
+
+    # ВАЖНО:
+    # для enumeration Bitrix очень часто приходит ID выбранного пункта.
+    # Если значение непустое и это не "нет" — считаем, что флаг включен.
+    return True
+
+
+def process_image_via_ai_server(image_bytes: bytes, manager_prompt: str) -> Optional[bytes]:
+    """Делегирует обработку изображения Серверу 2 через ai_processor.call_ai_server."""
+    result = call_ai_server(image_bytes, manager_prompt=manager_prompt)
+    if result.bytes_png is image_bytes:
+        # call_ai_server вернул fallback — значит AI не сработал
+        log("AI server skipped or failed; using original image")
+        return None
+    log(
+        "AI server success: "
+        f"remove={result.used_step_remove_overlays} "
+        f"bg={result.used_step_background} "
+        f"bg_desc={result.bg_description_en[:120]}"
+    )
+    return result.bytes_png
 
 
 # --- BITRIX WORKFLOW ---
@@ -172,8 +240,12 @@ def run_parser_workflow(deal_id: int) -> None:
     uf_res = os.getenv("UF_RESULT")
 
     uf_photo_deal = os.getenv("UF_DEAL_PHOTO_FIELD", "UF_CRM_1771756215")
+
     product_image_property_id = int(os.getenv("PRODUCT_IMAGE_PROPERTY_ID", "2332"))
     duplicate_to_detail_picture = os.getenv("DUPLICATE_TO_DETAIL_PICTURE", "0") == "1"
+
+    ai_enable_field_code = os.getenv("AI_ENABLE_FIELD_CODE", "UF_CRM_1772960770212").strip()
+    ai_prompt_field_code = os.getenv("AI_PROMPT_FIELD_CODE", "UF_CRM_1771432739854").strip()
 
     try:
         deal = call_b24("crm.deal.get", {"id": deal_id}).get("result") or {}
@@ -181,7 +253,13 @@ def run_parser_workflow(deal_id: int) -> None:
         if not url:
             return
 
-        log(f"--- D_{deal_id} Processing v68 ---")
+        ai_flag_raw = deal.get(ai_enable_field_code)
+        ai_prompt = (deal.get(ai_prompt_field_code) or "").strip()
+        ai_enabled = _is_ai_enabled_value(ai_flag_raw)
+        log(f"AI raw type={type(ai_flag_raw).__name__}, raw value={repr(ai_flag_raw)}")
+
+        log(f"--- D_{deal_id} Processing v69 ---")
+        log(f"AI flag raw={ai_flag_raw!r}, enabled={ai_enabled}, prompt={ai_prompt!r}")
 
         src = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30).text
         soup = BeautifulSoup(src, "html.parser")
@@ -189,16 +267,42 @@ def run_parser_workflow(deal_id: int) -> None:
 
         img_url = extract_img(soup, url)
         log(f"Detected image URL: {img_url}")
-        b24_file = download_image_as_b24_file(img_url)
+
+        # Исходная картинка
+        original_image_bytes = download_image_bytes(img_url)
+
+        # Логика разделения:
+        # - в товар всегда идёт исходник
+        # - в сделку идёт AI-версия, если включено и успешно отработало
+        product_image_bytes = original_image_bytes
+        deal_image_bytes = original_image_bytes
+
+        if original_image_bytes and ai_enabled:
+            ai_bytes = process_image_via_ai_server(original_image_bytes, ai_prompt)
+            if ai_bytes:
+                deal_image_bytes = ai_bytes
+                log(f"D_{deal_id}: AI image applied for deal, bytes={len(deal_image_bytes)}")
+            else:
+                log(f"D_{deal_id}: AI image skipped/fallback to original for deal")
+        elif original_image_bytes:
+            log(f"D_{deal_id}: AI disabled, using original image")
+
+        product_b24_file = bytes_to_b24_file(product_image_bytes, filename="product.jpg") if product_image_bytes else None
+        deal_b24_file = bytes_to_b24_file(deal_image_bytes, filename="product.png") if deal_image_bytes else None
 
         xml_id = hashlib.md5(url.encode()).hexdigest()
         exist = call_b24("crm.product.list", {"filter": {"XML_ID": xml_id}, "select": ["ID"]}).get("result")
 
-        fields = {"name": title, "detailText": desc_h, "detailTextType": "html", "iblockSectionId": 348}
+        fields = {
+            "name": title,
+            "detailText": desc_h,
+            "detailTextType": "html",
+            "iblockSectionId": 348,
+        }
 
-        # detailPicture: выключено по умолчанию, включается через env
-        if b24_file and duplicate_to_detail_picture:
-            fields["detailPicture"] = {"fileData": b24_file}
+        # detailPicture по желанию через env, и туда тоже только исходник
+        if product_b24_file and duplicate_to_detail_picture:
+            fields["detailPicture"] = {"fileData": product_b24_file}
 
         pid = None
         if exist:
@@ -222,34 +326,40 @@ def run_parser_workflow(deal_id: int) -> None:
             pid = int(pid)
             p_status = "Карточка создана"
 
-        # товар: PROPERTY_2332
-        if b24_file and pid:
-            okp = write_product_file_property_via_crm(pid, product_image_property_id, b24_file)
+        # Товар: всегда исходник
+        if product_b24_file and pid:
+            okp = write_product_file_property_via_crm(pid, product_image_property_id, product_b24_file)
             log(f"[photo{product_image_property_id}] write_result={okp}")
 
         d_status = add_to_deal_smart(deal_id, pid)
 
-        # сделка: UF_CRM_1771756215 (перезапись каждый запуск)
+        # Сделка: AI-версия, если она есть; иначе исходник
         upd_fields = {}
-        # НЕ пишем текст в поле комментария (uf_res)
-        if b24_file:
-            upd_fields[uf_photo_deal] = {"fileData": b24_file}
+        if deal_b24_file:
+            upd_fields[uf_photo_deal] = {"fileData": deal_b24_file}
 
+        # НЕ пишем текст в поле комментария (uf_res)
         if upd_fields:
             call_b24("crm.deal.update", {"id": deal_id, "fields": upd_fields})
 
-        # таймлайн/телега: безопасный report без битых f-string
+        # таймлайн/телега: безопасный report
         p_url = urlparse(webhook)
         domain = f"{p_url.scheme}://{p_url.netloc}"
+        ai_status = "Да" if ai_enabled else "Нет"
+
         report = (
-            f"🤖 [B]Парсер v68[/B]\n"
+            f"🤖 [B]Парсер v69[/B]\n"
             f"🤝 [URL={domain}/crm/deal/details/{deal_id}/]Сделка D_{deal_id}[/URL]: {d_status}\n"
             f"📦 {p_status}: {title}\n"
             f"📝 Характеристик: {ic}\n"
+            f"🖼 AI фото: {ai_status}\n"
             f"🌐 [URL={url}]Источник[/URL]"
         )
 
-        call_b24("crm.timeline.comment.add", {"fields": {"ENTITY_ID": deal_id, "ENTITY_TYPE": "deal", "COMMENT": report}})
+        call_b24(
+            "crm.timeline.comment.add",
+            {"fields": {"ENTITY_ID": deal_id, "ENTITY_TYPE": "deal", "COMMENT": report}},
+        )
         send_telegram_msg(report)
 
         log(f"D_{deal_id} Success")

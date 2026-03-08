@@ -2,8 +2,7 @@ requests==2.31.0
 python-dotenv==1.0.0
 beautifulsoup4==4.12.2
 openai>=1.0.0
-rembg
-onnxruntime
 pillow
+python-docx
 fastapi
-uvicorn[standard]
+uvicorn
